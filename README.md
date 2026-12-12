@@ -6,7 +6,7 @@ A browser-native AI coding agent. Bring your own provider keys, point it at a re
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![status](https://img.shields.io/badge/status-active%20development-2ea043)
 
-> **szrai** (say "serai") is a local-first coding workspace: chat with an agent, let it use real tools against a real project, review every diff, and keep the workflow on your device.
+> **szrai** (say "caeser ai") is a local-first coding workspace: chat with an agent, let it use real tools against a real project, review every diff, and keep the workflow on your device.
 
 ## What it does
 
@@ -81,7 +81,9 @@ Rooms and proposals are held in bridge memory and are cleared when the bridge st
 
 ## Agent tools
 
-list_files · ead_file · search_files · write_file · edit_file · make_dir · delete_path · move_path · un_command · generate_media · set_plan · spawn_subagent
+list_files · 
+ead_file · search_files · write_file · edit_file · make_dir · delete_path · move_path · 
+un_command · generate_media · set_plan · spawn_subagent
 
 Writes and commands are gated by approval (diffs shown) unless you disable the gate in Settings. Edits that would produce no visible change — identical content, CRLF↔LF churn, or a lone trailing newline — are skipped entirely: no approval prompt, no redundant write, and no +0 / -0 entry in the Changes tab. Every real mutation captures a checkpoint first — the dock shows **undo last**, and the **Changes** tab keeps a per-file diff you can revert individually or all at once.
 
@@ -109,11 +111,13 @@ POST /api/agent/run
 }
 `
 
-It responds with newline-delimited JSON: status / 	ext / easoning / 	ool / done / error events as they happen, then a final { "type": "result", … } line. Set pprove: false to run with mutating actions denied instead of auto-approved.
+It responds with newline-delimited JSON: status / 	ext / 
+easoning / 	ool / done / error events as they happen, then a final { "type": "result", … } line. Set pprove: false to run with mutating actions denied instead of auto-approved.
 
 ### Permission rules
 
-Settings → Agent → **Permission rules** holds an allow / deny / ask rule list. Rules are scoped per tool (or * for all) with an optional regex pattern for shell commands (un_command); mutating paths outside the workspace root are denied unless an explicit allow rule permits them. Auto-approve toggles remain as coarse overrides; custom rules take precedence in the agent loop.
+Settings → Agent → **Permission rules** holds an allow / deny / ask rule list. Rules are scoped per tool (or * for all) with an optional regex pattern for shell commands (
+un_command); mutating paths outside the workspace root are denied unless an explicit allow rule permits them. Auto-approve toggles remain as coarse overrides; custom rules take precedence in the agent loop.
 
 Completed agent runs and editor saves automatically update a take in local IndexedDB. A take is a snapshot of the work session: every linked project open at that moment (name, kind, preview/dev settings — never bridge tokens), all project chats plus seezrr chats, and every code milestone tagged with the project that owns it. Per-project milestones are also mirrored to /milestones/<project>.json in each linked workspace; a legacy global /milestones/milestones.json is moved into the current project on first load. In the **Takes** panel you can save a named take, download its portable .take.json, restore its tracked file versions, or delete it. A take includes chats and tool activity, so treat files as private. **Restore code** writes each project's milestones back to that project and only replaces paths recorded in the take; unrelated workspace files are left untouched.
 
