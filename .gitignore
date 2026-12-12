@@ -1,0 +1,17 @@
+﻿node_modules/
+dist/
+ref/
+generated/
+milestones/
+takes/
+*.log
+.DS_Store
+.vite/
+.env
+.env.*
+*.local
+crop-a-zoom.png
+fix-all.cjs
+fix-app.cjs
+szrai-vs-ref-report.html
+szrai-vs-ref-report.pdf

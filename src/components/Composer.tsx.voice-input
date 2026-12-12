@@ -1,0 +1,508 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Icon } from './Icon';
+
+export interface ComposerProps {
+  running: boolean;
+  mode: 'build' | 'plan';
+  files: string[];
+  activeLabel?: string;
+  activeModel?: string;
+  contextTokens: number;
+  contextLimit: number;
+  onSend: (text: string, attachments: string[], files?: File[]) => void;
+  onStop: () => void;
+  onModeChange: (mode: 'build' | 'plan') => void;
+  onOpenModels: () => void;
+  onAction: (action: string) => void;
+  /** Optional: when truthy, voice input is disabled (e.g. during agent runs). */
+  disabledTools?: string[];
+}
+
+const COMMANDS = [
+  { id: 'plan', label: '/plan', hint: 'switch to read-only planning mode' },
+  { id: 'build', label: '/build', hint: 'switch to build mode' },
+  { id: 'init', label: '/init', hint: 'create an AGENTS.md describing this project' },
+  { id: 'fix', label: '/fix', hint: 'find and fix the errors' },
+  { id: 'test', label: '/test', hint: 'run tests and fix failures' },
+  { id: 'explain', label: '/explain', hint: 'explain the selected area or file' },
+  { id: 'image', label: '/image', hint: 'generate an image from a prompt or reference' },
+  { id: 'video', label: '/video', hint: 'generate a video from a prompt or reference' },
+  { id: 'compact', label: '/compact', hint: 'start a fresh chat with a summary' },
+  { id: 'clear', label: '/clear', hint: 'clear this chat' },
+];
+
+export function Composer(props: ComposerProps) {
+  const {
+    running,
+    mode,
+    files,
+    activeLabel,
+    activeModel,
+    contextTokens,
+    contextLimit,
+    onSend,
+    onStop,
+    onModeChange,
+    onOpenModels,
+    onAction,
+    disabledTools,
+  } = props;
+
+  const [value, setValue] = useState('');
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [uploadFiles, setUploadFiles] = useState<File[]>([]);
+  const [uploadError, setUploadError] = useState('');
+  const [mention, setMention] = useState<{ query: string; start: number } | null>(null);
+  const [index, setIndex] = useState(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef<any | null>(null);
+
+  const addUploadFiles = (selected: FileList | null) => {
+    if (!selected) return;
+    const accepted: File[] = [];
+    const rejected: string[] = [];
+    for (const file of Array.from(selected)) {
+      if (file.size > 20 * 1024 * 1024) {
+        rejected.push(file.name);
+      } else {
+        accepted.push(file);
+      }
+    }
+    setUploadFiles((previous) => [
+      ...previous,
+      ...accepted.filter((file) => !previous.some((item) =>
+        item.name === file.name && item.size === file.size && item.lastModified === file.lastModified,
+      )),
+    ]);
+    setUploadError(rejected.length ? `Files over 20 MB were skipped: ${rejected.join(', ')}` : '');
+  };
+
+  const slashQuery = useMemo(() => {
+    if (mention) return null;
+    const match = /^\/([a-z]*)$/.exec(value.trim());
+    return match ? match[1] : null;
+  }, [value, mention]);
+
+  const slashMatches = useMemo(
+    () => (slashQuery === null ? [] : COMMANDS.filter((c) => c.id.startsWith(slashQuery))),
+    [slashQuery],
+  );
+
+  const mentionMatches = useMemo(() => {
+    if (!mention) return [];
+    const query = mention.query.toLowerCase();
+    return files
+      .filter((path) => !attachments.includes(path))
+      .map((path) => {
+        const name = path.split('/').pop() ?? path;
+        let score = 0;
+        if (!query) score = path.split('/').length;
+        else if (name.toLowerCase().startsWith(query)) score = -10;
+        else if (name.toLowerCase().includes(query)) score = -5;
+        else if (path.toLowerCase().includes(query)) score = 0;
+        else score = 999;
+        return { path, score };
+      })
+      .filter((item) => item.score < 999)
+      .sort((a, b) => a.score - b.score || a.path.length - b.path.length)
+      .slice(0, 8)
+      .map((item) => item.path);
+  }, [mention, files, attachments]);
+
+  const popupOpen = mention ? mentionMatches.length > 0 : slashMatches.length > 0;
+  const popupCount = mention ? mentionMatches.length : slashMatches.length;
+
+  useEffect(() => {
+    setIndex(0);
+  }, [mention?.query, slashQuery]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(240, Math.max(52, el.scrollHeight))}px`;
+  }, [value]);
+
+  const detectMention = (text: string, caret: number) => {
+    const before = text.slice(0, caret);
+    const match = /(?:^|\s)@([\w./\-]*)$/.exec(before);
+    if (match) {
+      setMention({ query: match[1], start: caret - match[1].length - 1 });
+    } else {
+      setMention(null);
+    }
+  };
+
+  const pickMention = (path: string) => {
+    if (!mention) return;
+    const textarea = textareaRef.current;
+    const caret = textarea?.selectionStart ?? value.length;
+    const next = `${value.slice(0, mention.start)}${value.slice(caret)}`;
+    const cleaned = next.replace(/\s{2,}/g, ' ').replace(/^\s+/, '');
+    setAttachments((prev) => (prev.includes(path) ? prev : [...prev, path]));
+    setValue(cleaned);
+    setMention(null);
+    requestAnimationFrame(() => {
+      textarea?.focus();
+      const pos = mention.start;
+      textarea?.setSelectionRange(pos, pos);
+    });
+  };
+
+  const submit = () => {
+    const text = value.trim();
+    if (!text && !attachments.length && !uploadFiles.length) return;
+    if (running) {
+      onSend(text, attachments, uploadFiles);
+      setValue('');
+      setAttachments([]);
+      setUploadFiles([]);
+      setUploadError('');
+      setMention(null);
+      return;
+    }
+
+    if (text.startsWith('/')) {
+      const command = COMMANDS.find((c) => text === c.label || text.startsWith(`${c.label} `));
+      if (command) {
+        const rest = text.slice(command.label.length).trim();
+        setValue('');
+        setAttachments([]);
+        setUploadFiles([]);
+        setUploadError('');
+        setMention(null);
+        if (command.id === 'plan') onModeChange('plan');
+        if (command.id === 'build') onModeChange('build');
+        if (command.id === 'image' || command.id === 'video') {
+          const kind = command.id;
+          onSend(
+            rest
+              ? `Generate a ${kind} using this prompt: ${rest}`
+              : `Generate a ${kind} using the attached reference files. Ask me for a description if no reference was attached.`,
+            attachments,
+            uploadFiles,
+          );
+          return;
+        }
+        if (command.id === 'clear') onAction('clear');
+        if (command.id === 'compact') onAction('compact');
+        if (command.id === 'init') {
+          onSend('Create an AGENTS.md for this project: purpose, stack, structure, conventions, how to run and test. Keep it under 60 lines.', attachments, uploadFiles);
+          return;
+        }
+        if (command.id === 'fix') {
+          onSend(rest ? `Find and fix: ${rest}` : 'Find and fix the current errors in this project. Verify the fix.', attachments, uploadFiles);
+          return;
+        }
+        if (command.id === 'test') {
+          onSend(rest ? `Run the tests and fix failures: ${rest}` : 'Run the test suite, then fix any failures.', attachments, uploadFiles);
+          return;
+        }
+        if (command.id === 'explain') {
+          onSend(rest ? `Explain ${rest}` : 'Explain the key logic in this project.', attachments, uploadFiles);
+          return;
+        }
+        return;
+      }
+    }
+
+    onSend(text, attachments, uploadFiles);
+    setValue('');
+    setAttachments([]);
+    setUploadFiles([]);
+    setUploadError('');
+    setMention(null);
+  };
+
+  const choosePopup = (i = index) => {
+    const command = slashMatches[i];
+    if (!command) return;
+    setValue(`${command.label} `);
+    if (command.id === 'plan') onModeChange('plan');
+    if (command.id === 'build') onModeChange('build');
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (popupOpen) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setIndex((i) => (i + 1) % popupCount);
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setIndex((i) => (i - 1 + popupCount) % popupCount);
+        return;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        choosePopup();
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMention(null);
+        return;
+      }
+    }
+
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      submit();
+    }
+  };
+
+  // Voice input: follows seezrr pattern exactly
+  // - window.SpeechRecognition / webkitSpeechRecognition
+  // - recognition.lang = navigator.language || 'en-US'
+  // - recognition.interimResults = true
+  // - recognition.continuous = false
+  // - onresult accumulates final + interim
+  // - onend finalizes and appends to composer input
+  // - onerror handles errors
+  // - setListening(true/false) for UI state
+  const startVoiceInput = () => {
+    if (disabledTools?.includes('voice')) return;
+    const SR: any = (typeof window !== 'undefined' ? window : undefined)?.SpeechRecognition ?? // $FlowFixMe
+      (typeof window !== 'undefined' ? window : undefined)?.webkitSpeechRecognition;
+    if (!SR) {
+      setListening(false);
+      return;
+    }
+    const recognition = new SR();
+    recognition.lang = navigator.language || 'en-US';
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    recognitionRef.current = recognition;
+    let finalTranscript = '';
+    recognition.onresult = (event: any) => {
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const chunk = event.results[i];
+        if (chunk.isFinal) finalTranscript += `${chunk[0].transcript} `;
+        else interim += chunk[0].transcript;
+      }
+      setListening(interim.trim() ? true : false);
+    };
+    recognition.onerror = (_event: any) => {
+      setListening(false);
+    };
+    recognition.onend = () => {
+      setListening(false);
+      const text = finalTranscript.trim();
+      if (text) setValue((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+    };
+    try {
+      recognition.start();
+    } catch (e) {
+      setListening(false);
+      return;
+    }
+    setListening(true);
+  };
+
+  const stopVoiceInput = () => {
+    recognitionRef.current?.stop();
+    setListening(false);
+  };
+
+  const ratio = contextLimit > 0 ? Math.min(1, contextTokens / contextLimit) : 0;
+
+  return (
+    <div className="composer-wrap">
+      <div className="composer">
+        <div className="composer-top">
+          <div className="mode-switch" role="tablist" aria-label="Agent mode">
+            <button
+              className={mode === 'build' ? 'active' : ''}
+              onClick={() => onModeChange('build')}
+              title="Build mode: read and write files"
+            >
+              <Icon name="zap" size={11} /> Build
+            </button>
+            <button
+              className={mode === 'plan' ? 'active' : ''}
+              onClick={() => onModeChange('plan')}
+              title="Plan mode: explore and propose, no edits"
+            >
+              <Icon name="layers" size={11} /> Plan
+            </button>
+          </div>
+
+          <button className="model-pill" onClick={onOpenModels} title="Change model / provider">
+            <Icon name="mesh" size={11} />
+            <span className="model-pill-label">{activeLabel ?? 'No provider'}</span>
+            <span className="model-pill-model">{activeModel ? activeModel.split('/').pop() : 'set a key'}</span>
+            <Icon name="chevronDown" size={11} />
+          </button>
+        </div>
+
+        {popupOpen && (
+          <div className="popup">
+            <div className="popup-head">{mention ? 'Attach file' : 'Commands'}</div>
+            {(mention ? mentionMatches : slashMatches.map((c) => c.id)).map((item, i) => {
+              const isMention = !!mention;
+              const label = isMention ? item : (slashMatches[i]?.label ?? item);
+              const hint = isMention
+                ? item.split('/').slice(-1)[0]
+                : slashMatches[i]?.hint;
+              return (
+                <button
+                  key={label as string}
+                  className={`popup-item ${i === index ? 'active' : ''}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    if (isMention) pickMention(item as string);
+                    else {
+                      setIndex(i);
+                      setValue(`${slashMatches[i].label} `);
+                      if (slashMatches[i].id === 'plan') onModeChange('plan');
+                      if (slashMatches[i].id === 'build') onModeChange('build');
+                      textareaRef.current?.focus();
+                    }
+                  }}
+                >
+                  <Icon name={isMention ? 'file' : 'command'} size={12} />
+                  <span className="popup-label">{label as string}</span>
+                  <span className="popup-hint">{hint}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {!!(attachments.length || uploadFiles.length) && (
+          <div className="attach-row">
+            {attachments.map((path) => (
+              <span key={path} className="attach-chip">
+                <Icon name="file" size={10} />
+                {path}
+                <button onClick={() => setAttachments((prev) => prev.filter((p) => p !== path))} aria-label="Remove">
+                  <Icon name="x" size={10} />
+                </button>
+              </span>
+            ))}
+            {uploadFiles.map((file) => (
+              <span key={`${file.name}:${file.size}:${file.lastModified}`} className="attach-chip">
+                <Icon name="file" size={10} />
+                <span>{file.name} · {(file.size / 1024).toFixed(0)} KB</span>
+                <button
+                  onClick={() => setUploadFiles((previous) => previous.filter((item) => item !== file))}
+                  aria-label={`Remove ${file.name}`}
+                >
+                  <Icon name="x" size={10} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        {uploadError && <div className="mini-error">{uploadError}</div>}
+
+        <textarea
+          ref={textareaRef}
+          className="composer-input"
+          value={value}
+          placeholder={
+            running
+              ? 'Agent is working — your message will be queued…'
+              : mode === 'plan'
+                ? 'Describe what you want to build. szrai will research and plan first.'
+                : 'Describe a change…  @ files   / commands'
+          }
+          onChange={(e) => {
+            setValue(e.target.value);
+            detectMention(e.target.value, e.target.selectionStart);
+          }}
+          onKeyDown={onKeyDown}
+          onKeyUp={(e) => detectMention(e.currentTarget.value, e.currentTarget.selectionStart)}
+          onBlur={() => setTimeout(() => setMention(null), 120)}
+          rows={1}
+        />
+
+        <div className="composer-bottom">
+          <div className="composer-tools">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="*/*"
+              hidden
+              onChange={(event) => {
+                addUploadFiles(event.currentTarget.files);
+                event.currentTarget.value = '';
+              }}
+            />
+            <button
+              className="icon-btn"
+              title="Attach any local file"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Icon name="paperclip" size={15} />
+            </button>
+            <button
+              className="icon-btn"
+              title="Attach a project file by typing @"
+              onClick={() => {
+                const current = value;
+                const next = `${current}${current.endsWith(' ') || !current ? '' : ' '}@`;
+                setValue(next);
+                const caret = next.length;
+                requestAnimationFrame(() => {
+                  textareaRef.current?.focus();
+                  textareaRef.current?.setSelectionRange(caret, caret);
+                  setMention({ query: '', start: caret - 1 });
+                });
+              }}
+            >
+              <Icon name="folder" size={14} />
+            </button>
+
+            <div className="context-meter" title={`~${contextTokens.toLocaleString()} tokens of ${contextLimit.toLocaleString()}`}>
+              <div className="context-bar">
+                <span style={{ width: `${Math.max(2, ratio * 100)}%` }} className={ratio > 0.85 ? 'hot' : ''} />
+              </div>
+              <span className="context-text">{(contextTokens / 1000).toFixed(1)}k</span>
+            </div>
+
+            <button
+              className={`mic-btn${listening ? ' listening' : ''}`}
+              onClick={listening ? stopVoiceInput : startVoiceInput}
+              title={listening ? 'Stop listening' : 'Dictate with voice'}
+              aria-label={listening ? 'Stop listening' : 'Dictate with voice'}
+              disabled={running || (disabledTools?.includes('voice') as boolean)}
+            >
+              <Icon name="mic" size={13} />
+            </button>
+          </div>
+
+          <div className="composer-actions">
+            <span className="kbd-hint">
+              <kbd>⏎</kbd> send · <kbd>⇧⏎</kbd> newline
+            </span>
+            {running && (
+              <button className="send-btn stop" onClick={onStop} title="Stop">
+                <Icon name="stop" size={14} />
+              </button>
+            )}
+            <button
+              className="send-btn"
+              onClick={submit}
+              disabled={!value.trim() && !attachments.length && !uploadFiles.length}
+              title={running ? 'Queue message' : 'Send'}
+            >
+              <Icon name="arrowUp" size={15} />
+            </button>
+          </div>
+        </div>
+      </div>
+      <div className="composer-foot">
+        <span>
+          <Icon name="shield" size={10} /> keys stay local · request text goes to the model mesh; binary references go to the lead model when supported
+        </span>
+      </div>
+    </div>
+  );
+}
